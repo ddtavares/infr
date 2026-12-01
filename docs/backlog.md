@@ -1679,6 +1679,21 @@ in-kernel change, skipping the O rescale for blocks where no row's max moved
 read of llama.cpp's `flash_attn_cm1_flip` in the same doc lists the larger
 candidates (Q and O in registers, no workgroup barriers in the key loop).
 
+**Subgroups own their rows, 2026-12-02** (same doc, "Subgroups that own their
+rows"): the new `attn_flash_sg` (`attn_flash.sg_rows`, on for RDNA4 under RADV
+by the row `radv-rdna4-flash-sg-rows`) keeps O in coopmat accumulators, gives
+each subgroup its own 4 KB slab and has no workgroup barrier in the key loop.
+RADV builds it with 16 KB of LDS, 192 VGPRs (133 before scheduling) and 8
+subgroups per SIMD, against `attn_flash_warp_bm32`'s 31 KB, 256 and 4. Same
+bits; the dispatch at d32768 goes from 9.9 to 6.2 ms, and pp512 at d8192 and
+d32768 gains 40.5% and 44.5% on Qwen3-1.7B, 28.7% and 46.0% on Qwen3-8B. Still
+to do: the AMD Windows driver's side (the orchestrator's RX 7900 XTX run decides
+its row), and the Radeon GPU Analyzer statistics this entry first asked for.
+Left in the kernel: Q is read from global memory every key block (registers
+would add 64 VGPRs a lane past the occupancy LDS already sets), and the S slab's
+64-float row stride likely gives the softmax reads the same bank conflicts as
+before, not measured (padding it would take the slab past 4 KB).
+
 ### B-TOL-FLASH-SPLITK — no tolerance-gate run reaches the split-K flash prefill (2026-11-30)
 
 **Kind:** coverage gap, found by reading; the one-split half is not confirmed by
@@ -1697,10 +1712,11 @@ Read from `adapter.rs` (`flash_geom`), a prefill chunk takes the flash tier at
 a cache that covers the 64-key padded read. ERNIE-4.5-0.3B and Qwen3-0.6B have
 hd 128 (their GGUF `attention.key_length`), so their long prompt (182 to 185
 tokens) on the `gpu` and `gpu-float*` configurations (one default chunk) should
-take `attn_flash_warp`, or `attn_flash_warp_bm32` where a row forces it, as
-`docs/gpu-tolerance.md` says. `gpu-ub32` (32-row chunks under 8192 keys) does
-not. The kernel lists printed by the 2026-11-30 run on the RX 9060 XT under RADV
-(`gpu_seam_tolerance_float_runs_build_no_int8_kernel`,
+take `attn_flash_warp`, `attn_flash_warp_bm32` where a row forces it, or
+`attn_flash_sg` where a row sets `attn_flash.sg_rows` (RDNA4 under RADV, from
+2026-12-02), as `docs/gpu-tolerance.md` says. `gpu-ub32` (32-row chunks under
+8192 keys) does not. The kernel lists printed by the 2026-11-30 run on the RX
+9060 XT under RADV (`gpu_seam_tolerance_float_runs_build_no_int8_kernel`,
 `..._moe_decode_float_reaches_moe_models_only`,
 `..._nocoopmat_runs_build_no_coopmat_gemm`) show no `attn_flash*`, but each of
 those tests runs prompt 1 (36 tokens) for 4 steps, below the 64-row floor, so
@@ -1818,10 +1834,15 @@ In order:
    - Done: the shared-memory flash kernels skip the O rescale and its barrier
      for a key block where no row's max moved. Same bits; pp512 +4.8% at d8192
      and +10.6% at d32768 on Qwen3-1.7B, +11.6% at d32768 on Qwen3-8B.
-   - Next, from the read of llama.cpp's `flash_attn_cm1_flip`: subgroups that
-     own their rows with Q and O in registers, Q in registers alone, and, for
-     the flash prefill, one K/V read shared by a KV group's query heads (decode
-     already has it: `attn_split.decode_gqa_heads`).
+   - Done 2026-12-02: subgroups that own their rows, with O in registers and no
+     workgroup barrier (`attn_flash_sg`, `attn_flash.sg_rows`, on for RDNA4
+     under RADV). Same bits; pp512 +40.5% and +44.5% at d8192 and d32768 on
+     Qwen3-1.7B, +28.7% and +46.0% on Qwen3-8B. Against llama.cpp at d32768 the
+     gap is now −24% and −21% (from −47% and −46% in the same rounds).
+   - Next, from the same read: one K/V read shared by a KV group's query heads
+     for the flash prefill (decode already has it:
+     `attn_split.decode_gqa_heads`), Q in registers if a register budget allows
+     it, and the AMD Windows driver's verdict on `attn_flash.sg_rows`.
 3. **Turn-to-turn reuse.** An agent resends the same growing prefix, so KV
    prefix reuse across requests in `infr serve` decides the time to first token:
    check what is reused today, how far it reaches, and what breaks it.

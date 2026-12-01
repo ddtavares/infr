@@ -527,6 +527,21 @@ pub(crate) static PARAMS: &[Param] = &[
     },
     Param {
         family: "attn_flash",
+        name: "sg_rows",
+        kind: Kind::Variant,
+        ty: Ty::Bool,
+        axis: Axis::None,
+        doc:
+            "the hd=128 flash prefill over a bound f16 cache takes attn_flash_sg, in which each \
+              subgroup owns 16 query rows with O in registers and no workgroup barrier (the \
+              output is bit-identical); other head dims, BDA, staged and dequant builds keep theirs",
+        rule: "false (a row turns it on for AMD RDNA4 under RADV)",
+        default: |_, _| Value::Bool(false),
+        get: |t, _| Value::Bool(t.flash_sg_rows),
+        set: |t, _, v| t.flash_sg_rows = v.flag(),
+    },
+    Param {
+        family: "attn_flash",
         name: "splits",
         kind: Kind::Host,
         ty: uint(0, super::ATTN_PREFILL_MAX_SPLITS as u64),

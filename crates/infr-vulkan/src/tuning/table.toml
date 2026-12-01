@@ -163,6 +163,20 @@ command = "INFR_DEV=Vulkan0 INFR_PROF_OPS=1 infr bench Qwen3-1.7B-Q4_K_M -p 512 
 evidence = "pp512 at d8192 3487.2/3460.7/3454.1 -> 3704.4/3692.1/3679.3 t/s (+6.5% on the means), at d32768 1245.1/1246.0/1245.1 -> 1368.7/1369.1/1368.4 (+9.9%); flash time over 56 dispatches 183.5/184.9/185.2 -> 165.3/166.5/167.2 ms at d8192 (9.9% shorter, 3.30 -> 2.97 ms a dispatch) and 706.0/705.2/705.6 -> 631.7/632.0/632.7 ms at d32768 (10.4% shorter); output against the 64-row tile: attn_flash_warp_bm32_matches_bm64_bitwise; one model, one card (CHANGELOG; docs/backlog.md B-RADV-RDNA4-FLASH)"
 
 [[row]]
+id = "radv-rdna4-flash-sg-rows"
+match = { vendor = "amd", arch = "AmdRdna4", driver = "MESA_RADV" }
+verified = "maintainer"
+params = { "attn_flash.sg_rows" = true }
+
+[row.source]
+by = "infr maintainers"
+device = "AMD Radeon RX 9060 XT (RADV GFX1200, 32 CUs)"
+driver = "Mesa 25.3.5 RADV (MESA_RADV)"
+date = "2026-12-02"
+command = "INFR_TUNE=attn_flash.sg_rows=false|true infr --config <empty file> bench --dev Vulkan0 Qwen3-1.7B-Q4_K_M and Qwen3-8B-Q4_K_M -p 512 -n 0 -d D -r 3 at d0, d8192 and d32768, release build of the change, the two settings alternated over 3 rounds (round 2 ran the parameter on first), VRAM settled below 1 GiB before each run; one INFR_PROF_OPS=1 run per setting on Qwen3-1.7B at d32768"
+evidence = "pp512 means over the rounds, off -> on: Qwen3-1.7B 6160.2 -> 6388.0 t/s at d0 (+3.7%), 3958.7 -> 5562.7 at d8192 (+40.5%), 1531.9 -> 2214.3 at d32768 (+44.5%); Qwen3-8B 1894.4 -> 1921.1 at d0 (+1.4%), 1128.1 -> 1451.3 at d8192 (+28.7%), 530.8 -> 775.3 at d32768 (+46.0%); flash at d32768 9.95 -> 6.19 ms a dispatch (attn_flash_warp_bm32 -> attn_flash_sg, 28 dispatches); output bit-identical to attn_flash_warp and attn_flash_warp_bm32 (attn_flash_sg_matches_warp_bitwise) and gpu_deep_tolerance_qwen3 reads main's figures; one card (CHANGELOG; docs/perf/vulkan-long-context.md)"
+
+[[row]]
 id = "radv-rdna4-q4k-decode-float"
 match = { vendor = "amd", arch = "AmdRdna4", driver = "MESA_RADV" }
 verified = "maintainer"

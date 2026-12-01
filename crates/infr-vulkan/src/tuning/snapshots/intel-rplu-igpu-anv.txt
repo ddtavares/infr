@@ -1,6 +1,6 @@
 device:  Intel(R) Graphics (RPL-U) (IntelXe1, INTEL_OPEN_SOURCE_MESA, integrated)
 match:   vendor=intel arch=IntelXe1 driver=INTEL_OPEN_SOURCE_MESA integrated=true device_id=0xa721 cu=0 subgroup=8-32 driver_version=0x6803001
-hash:    32fb0bd8
+hash:    bc95ad1b
 rows:
   intel-xe-lp-anv-integrated-mmq-lo [class row, maintainer] sets gemm.mmq_lo
   intel-xe-lp-anv-integrated-no-dp4a-kq [class row, maintainer] sets gemm.dp4a_kq
@@ -35,6 +35,7 @@ mmv_mrow.o4_all_widths       true      default
 mmv_mrow.q4k_packed_meta     false     default
 attn_flash.min_rows          24        default
 attn_flash.force_bm32        false     default
+attn_flash.sg_rows           false     default
 attn_flash.splits            0         default
 attn_flash.full_wg           1024      default
 attn_flash.target_wg         2048      default

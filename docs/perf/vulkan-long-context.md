@@ -4,7 +4,8 @@ B-LONG-CONTEXT-PRIORITY step 1 (`backlog.md`, B63): prefill and decode at depth
 against llama.cpp on the same GGUF and device, and a per-op profile at depth.
 Measurement only, except the last two sections, which record kernel changes:
 "Decode attention with GQA groups" and "Flash prefill at depth: what limits the
-kernel", which starts step 2.
+kernel", which starts step 2. The tables below predate those changes; "Subgroups
+that own their rows" has where the prefill gap stands after them.
 
 ## Setup
 
@@ -569,3 +570,93 @@ t/s, the mean of the rounds' 3-rep averages, range over the rounds in brackets:
 One `INFR_PROF_OPS=1` run each on Qwen3-1.7B at d32768 (`-r 1`):
 `attn_flash_warp_bm32` took 314.4 ms over 28 dispatches on `main` (11.2 ms each)
 and 278.2 ms with the change (9.9 ms each), 11.5% less.
+
+### Subgroups that own their rows (2026-12-02)
+
+The largest candidate from the read of llama.cpp's kernel, as a new build,
+`attn_flash_sg`, behind the tuning parameter `attn_flash.sg_rows` and on by the
+row `radv-rdna4-flash-sg-rows` for RDNA4 under RADV. A workgroup is four 32-lane
+subgroups and 64 query rows, and each subgroup owns 16 rows outright:
+
+- **O in registers.** The 16×128 O lives in eight f32 coopmat accumulators for
+  the whole key loop. The correction multiplies it element by element, each
+  element finding its row through a row-number accumulator built once (the
+  element-to-row mapping is not specified). It is skipped where every correction
+  of the subgroup is exactly 1.0, as in the section above.
+- **A slab per subgroup.** S (16×64 f32) is stored to a 4 KB slab of the
+  subgroup's own; P (f16, packed in pairs) is written over the S rows the
+  softmax has already read, and the masked V tile over the rest. 16 KB for the
+  workgroup, against `attn_flash_warp_bm32`'s 31 KB.
+- **No workgroup barrier.** Subgroups share nothing, so the key loop has only
+  subgroup barriers, and each subgroup's loop ends at its own rows' causal end.
+- **Q is still read from global memory** each key block: held in registers it
+  would take another 64 VGPRs a lane, and shared memory already caps the
+  occupancy at 8 subgroups per SIMD.
+
+The sums are the warp kernel's, in the same order: the same 64-key blocks and
+split ranges, S over the head dim in 16-wide steps from 0, the softmax by the
+same 4-lane clusters (each subgroup runs it twice, rows 0–7 then 8–15), P
+rounded to f16, O scaled in f32, then P·V over keys 0, 16, 32 and 48. The
+per-block softmax arithmetic (the masked score, `exp(s − m)`, the correction and
+the sum update) is now one include, `flash_softmax.glsl`, used by every coopmat
+flash prefill kernel and the combine, so plan 24 S8 changes the `exp` in one
+place; every other flash build's SPIR-V is byte-identical to `main`'s after the
+move. The output is bit-identical to `attn_flash_warp` and
+`attn_flash_warp_bm32` on the same device and input
+(`attn_flash_sg_matches_warp_bitwise`, which a reversed P·V key order fails),
+and `gpu_deep_tolerance_qwen3` (reference cache `on`) reads the same figures as
+`main`. A split that starts past some rows' causal end leaves their partial with
+the max −1e30 and a sum and O that can differ from the warp kernel's; the
+combine weighs it by exactly 0, which the test holds by checking every partial
+finite and every row given a split with a real max.
+
+`RADV_DEBUG=shaderstats`, the pipeline with 16384 B of LDS: 192 VGPRs (133
+before scheduling), 128 SGPRs, no spills, 8 subgroups per SIMD (shared memory
+and registers both allow 8), 3043 instructions (1512 VALU, 436 VMEM, 73
+branches). `attn_flash_warp_bm32`, the same run: 31744 B, 256 VGPRs (70 before
+scheduling), 4 subgroups per SIMD, 1918 instructions.
+
+Release build of the change, RX 9060 XT under RADV (Mesa 25.3.5), the parameter
+off and on alternated over three rounds (round 2 ran it on first), each run
+after the VRAM in use settled below 1 GiB, with `llama-bench` (`ref/llama.cpp`
+at `db11654`) in the same rounds:
+
+```sh
+INFR_TUNE=attn_flash.sg_rows=false|true infr --config <empty file> bench \
+  --dev Vulkan0 MODEL -p 512 -n 0 -d D -r 3
+llama-bench -m GGUF -dev Vulkan0 -ngl 99 -p 512 -n 0 -d D -r 3 -o jsonl
+```
+
+pp512 t/s, the mean of the rounds' 3-rep averages, range over the rounds in
+brackets. infr prefills in 1024-row chunks and `llama-bench` in its default
+512-row ubatch:
+
+| Model      | Depth | off                    | on                     | on/off | llama.cpp              | off/llama | on/llama |
+| ---------- | ----- | ---------------------- | ---------------------- | ------ | ---------------------- | --------- | -------- |
+| Qwen3-1.7B | 0     | 6160.2 (6152.9–6167.5) | 6388.0 (6367.8–6401.1) | +3.7%  |                        |           |          |
+| Qwen3-1.7B | 8192  | 3958.7 (3949.2–3976.9) | 5562.7 (5547.3–5581.8) | +40.5% | 5145.9 (4282.9–5851.4) | −23.1%    | +8.1%    |
+| Qwen3-1.7B | 32768 | 1531.9 (1528.8–1534.4) | 2214.3 (2213.4–2215.1) | +44.5% | 2894.2 (2823.1–3017.1) | −47.1%    | −23.5%   |
+| Qwen3-8B   | 0     | 1894.4 (1892.6–1896.3) | 1921.1 (1920.2–1922.4) | +1.4%  |                        |           |          |
+| Qwen3-8B   | 8192  | 1128.1 (1127.0–1129.6) | 1451.3 (1449.3–1454.3) | +28.7% | 1707.8 (1703.2–1711.5) | −33.9%    | −15.0%   |
+| Qwen3-8B   | 32768 | 530.8 (530.8–530.9)    | 775.3 (775.0–775.5)    | +46.0% | 977.4 (974.1–981.3)    | −45.7%    | −20.7%   |
+
+- The gap to llama.cpp at depth roughly halves: from −47% and −46% to −24% and
+  −21% at d32768, and on Qwen3-8B from −34% to −15% at d8192. The first table's
+  gaps (−34% and −54%, −35% and −52%) were measured before the rescale skip.
+- llama.cpp's Qwen3-1.7B d8192 cell is noisy: round 1 read 4282.9 t/s (± 121.5
+  within the run) against 5851.4 and 5303.3, so "ahead" there rests on the
+  noisier side.
+- Qwen3-8B at d0 runs at a 10% spread within each run in both settings.
+- No cell is slower with the parameter on.
+
+One `INFR_PROF_OPS=1` run per setting on Qwen3-1.7B at d32768 (`-r 1`): the
+flash prefill took 278.5 ms over 28 dispatches off (`attn_flash_warp_bm32`, 9.9
+ms each) and 173.3 ms on (`attn_flash_sg`, 6.2 ms each), 37.8% less; it is 75%
+of the device time, from 84%.
+
+Not measured: the AMD Windows driver (which reports 32 KB of shared memory, so
+the new build's 16 KB fits it), NVIDIA, Intel and Apple, all of which can run
+the build with the parameter on. Not covered by the build: head dims other than
+128 (`attn_flash`, `attn_flash_partial`), the BDA builds, the staged and
+dequant-in-flash builds, and `kernels.vulkan.flash_warp = false`, which keep the
+kernel they took before.

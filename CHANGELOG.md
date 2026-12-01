@@ -69,6 +69,28 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Added
 
+- **Tuning parameter `attn_flash.sg_rows`**: the coopmat flash prefill at head
+  dim 128 over a bound f16 KV cache takes the new `attn_flash_sg`, in which each
+  of a workgroup's four subgroups owns 16 query rows outright, its O held in
+  coopmat accumulators across the key loop, its scores and probabilities in a 4
+  KB shared-memory slab of its own, and no workgroup barrier (16 KB of shared
+  memory against `attn_flash_warp_bm32`'s 31 KB; 8 subgroups per SIMD under RADV
+  against 4). It is bit-identical to `attn_flash_warp` and
+  `attn_flash_warp_bm32` (`attn_flash_sg_matches_warp_bitwise`), and
+  `gpu_deep_tolerance_qwen3` reads `main`'s figures. Every other flash build
+  keeps the one it took: other head dims (`attn_flash`, `attn_flash_partial`),
+  the BDA builds (`INFR_KV_COOPMAT_BDA`), the staged and dequant-in-flash builds
+  and `kernels.vulkan.flash_warp = false`. A device without subgroup shuffle and
+  vote keeps it off. Default: off, and on for AMD RDNA4 under RADV by the table
+  row `radv-rdna4-flash-sg-rows`. On the RX 9060 XT under RADV (Mesa 25.3.5),
+  pp512 means over three alternated rounds, off to on: Qwen3-1.7B Q4_K_M 6160.2
+  to 6388.0 t/s at d0 (+3.7%), 3958.7 to 5562.7 at d8192 (+40.5%) and 1531.9 to
+  2214.3 at d32768 (+44.5%); Qwen3-8B Q4_K_M 1894.4 to 1921.1 at d0 (+1.4%),
+  1128.1 to 1451.3 at d8192 (+28.7%) and 530.8 to 775.3 at d32768 (+46.0%). The
+  flash dispatch at d32768 goes from 9.9 to 6.2 ms. Against `llama-bench` in the
+  same rounds the d32768 gap goes from −47% to −24% (Qwen3-1.7B) and from −46%
+  to −21% (Qwen3-8B) (`docs/perf/vulkan-long-context.md`). The AMD Windows
+  driver, NVIDIA, Intel and Apple are not measured.
 - **Tuning parameter `attn_split.decode_gqa_heads` (1, 2 or 4)**: one Vulkan
   decode split-K attention workgroup takes that many query heads of one KV head
   (the new `attn_decode_g2` and `attn_decode_g4` builds, and their replay
@@ -183,6 +205,13 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Changed
 
+- **The coopmat flash prefill kernels share one online-softmax include**,
+  `flash_softmax.glsl`: the masked score, `exp(s − m)`, the correction and the
+  running-sum update of `attn_flash`, `attn_flash_partial`, `attn_flash_warp`,
+  `attn_flash_reg` and `attn_flash_sg`, and the split weights of
+  `attn_flash_combine`, so a change to the `exp` (plan 24 S8) is made once. Each
+  kernel keeps its reduction shape, and every existing build compiles to the
+  same SPIR-V, byte for byte, as before.
 - **The coopmat flash prefill skips its O rescale for a key block where no row's
   max moved.** `attn_flash`, `attn_flash_partial` and `attn_flash_warp` (every
   tile, `_bda`, `-DSTAGE` and dequant build) multiplied the whole shared-memory
